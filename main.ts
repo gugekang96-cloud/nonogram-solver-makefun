@@ -1,615 +1,1126 @@
-// Nonogram solver entry: exact line solving by automaton DP, incremental
-// propagation over dirty lines only, depth-first search with trail undo,
-// and contradiction probing at the root. Work is budgeted in line solves
-// (a deterministic function of puzzle size), never by the clock, so two
-// runs on the same input produce byte-identical output.
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 
-const UNKNOWN = 0;
-const FILLED = 1;
-const EMPTY = 2;
-
-// ---------- puzzle parsing ----------
-
-function parsePuzzle(text) {
-  const lines = text.trim().split('\n');
-  const head = lines[0].trim().split(/\s+/).map(Number);
-  const width = head[0];
-  const height = head[1];
-  const clue = (s) => {
-    const t = s.trim();
-    if (t === '0' || t === '') return [];
-    return t.split(/\s+/).map(Number);
+// --- Deterministic PRNG & Hash (seeded strictly from puzzle content) ---
+function fnv1a(W, H, rowClues, colClues) {
+  let h = 2166136261 >>> 0;
+  const mix = (v) => {
+    h ^= v >>> 0;
+    h = Math.imul(h, 16777619) >>> 0;
   };
-  const rows = [];
-  const cols = [];
-  for (let y = 0; y < height; y++) rows.push(clue(lines[1 + y] ?? '0'));
-  for (let x = 0; x < width; x++) cols.push(clue(lines[1 + height + x] ?? '0'));
-  return { width, height, rows, cols };
+  mix(W);
+  mix(H);
+  for (let r = 0; r < H; r++) {
+    const c = rowClues[r];
+    mix(c.length + 1000);
+    for (let i = 0; i < c.length; i++) mix(c[i]);
+  }
+  for (let col = 0; col < W; col++) {
+    const c = colClues[col];
+    mix(c.length + 2000);
+    for (let i = 0; i < c.length; i++) mix(c[i]);
+  }
+  return h >>> 0;
 }
 
-// ---------- line automaton ----------
-// A state is (j, r): j blocks fully placed, r cells of block j placed so far
-// (r = 0 means "between blocks", the next block to place is block j).
-// State id = offset[j] + r, offset[j] = sum_{t<j} (clue[t] + 1).
-// One extra terminal state id = offset[k] stands for (k, 0): all blocks done.
-
-function buildLine(clue) {
-  const k = clue.length;
-  const offset = new Int32Array(k + 1);
-  for (let j = 0; j < k; j++) offset[j + 1] = offset[j] + clue[j] + 1;
-  const nStates = offset[k] + 1; // includes terminal state
-  const onEmpty = new Int32Array(nStates).fill(-1);
-  const onFilled = new Int32Array(nStates).fill(-1);
-  for (let j = 0; j < k; j++) {
-    for (let r = 0; r <= clue[j]; r++) {
-      const s = offset[j] + r;
-      if (r === 0) onEmpty[s] = s; // stay in the gap before block j
-      else if (r === clue[j]) onEmpty[s] = offset[j + 1]; // run closed, gap before next block
-      if (r < clue[j]) onFilled[s] = s + 1;
-    }
-  }
-  onEmpty[offset[k]] = offset[k]; // terminal state: trailing empties
-  // Accepting after the last cell: terminal state, or last block's run just
-  // completed exactly at the end of the line.
-  const accept = new Uint8Array(nStates);
-  accept[offset[k]] = 1;
-  if (k > 0) accept[offset[k - 1] + clue[k - 1]] = 1;
-  return { clue, nStates, onEmpty, onFilled, accept };
+function makeRng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
-// ---------- solver ----------
-
-class Solver {
-  constructor(puzzle) {
-    this.W = puzzle.width;
-    this.H = puzzle.height;
-    this.grid = new Int8Array(this.W * this.H);
-    this.rowLines = puzzle.rows.map(buildLine);
-    this.colLines = puzzle.cols.map(buildLine);
-    this.rowUnk = new Int32Array(this.H).fill(this.W);
-    this.colUnk = new Int32Array(this.W).fill(this.H);
-    this.totalUnk = this.W * this.H;
-    this.trail = []; // cell indices set since start (old value always UNKNOWN)
-    this.work = 0; // line solves spent
-    this.budget = Infinity;
-    this.outOfBudget = false;
-    // Reusable scratch buffers for line DP, sized for the largest line.
-    let maxL = Math.max(this.W, this.H);
-    let maxS = 1;
-    for (const l of this.rowLines) maxS = Math.max(maxS, l.nStates);
-    for (const l of this.colLines) maxS = Math.max(maxS, l.nStates);
-    this.maxL = maxL;
-    this.maxS = maxS;
-    // Reachable-state lists per position (stride maxS) plus counts, and a
-    // scratch membership mark array. Only states actually reachable are
-    // ever touched, which keeps each line solve near O(L * active states).
-    this.fwdStore = new Int32Array((maxL + 1) * maxS);
-    this.bwdStore = new Int32Array((maxL + 1) * maxS);
-    this.fwdCnt = new Int32Array(maxL + 1);
-    this.bwdCnt = new Int32Array(maxL + 1);
-    this.mark = new Uint8Array(maxS);
-    this.lineCells = new Int8Array(maxL);
-    this.lineOut = new Int8Array(maxL);
-    // Scratch for probing: value deduced for a cell in the first trial,
-    // tagged with a per-probe stamp so no clearing pass is needed.
-    this.probeVal = new Int8Array(this.W * this.H);
-    this.probeStamp = new Int32Array(this.W * this.H);
-    this.probeTick = 0;
-    // Worklist of dirty lines: encode row y as y, column x as H + x.
-    // A line can be re-queued after being processed, so the queue is a
-    // growable array consumed through a head index.
-    this.queue = [];
-    this.inQueue = new Uint8Array(this.W + this.H);
+function luby(i) {
+  let size = 1;
+  let seq = 0;
+  while (size < i + 1) {
+    seq++;
+    size = 2 * size + 1;
   }
-
-  setCell(idx, value) {
-    this.grid[idx] = value;
-    this.trail.push(idx);
-    const y = (idx / this.W) | 0;
-    const x = idx - y * this.W;
-    this.rowUnk[y]--;
-    this.colUnk[x]--;
-    this.totalUnk--;
+  while (size - 1 !== i) {
+    size = (size - 1) >>> 1;
+    seq--;
+    i = i % size;
   }
+  return 1 << seq;
+}
 
-  undoTo(checkpoint) {
-    const trail = this.trail;
-    while (trail.length > checkpoint) {
-      const idx = trail.pop();
-      this.grid[idx] = UNKNOWN;
-      const y = (idx / this.W) | 0;
-      const x = idx - y * this.W;
-      this.rowUnk[y]++;
-      this.colUnk[x]++;
-      this.totalUnk++;
+// --- 1-Step Unambiguous Nonogram Line DFA ---
+function buildLine(id, isRow, len, start, step, clues) {
+  const K = clues.length;
+  let sumB = 0;
+  for (let i = 0; i < K; i++) sumB += clues[i];
+  const S = K === 0 ? 1 : sumB + K;
+  const slack = len - (S - 1);
+
+  const stayW = new Uint8Array(S);
+  const stepW = new Uint8Array(S);
+  const stepB = new Uint8Array(S);
+
+  if (K === 0) {
+    stayW[0] = 1;
+  } else {
+    let s = 0;
+    for (let k = 0; k < K; k++) {
+      stayW[s] = 1;
+      stepB[s] = 1;
+      const b = clues[k];
+      for (let j = 1; j < b; j++) {
+        stepB[s + j] = 1;
+      }
+      const endState = s + b;
+      if (k < K - 1) {
+        stepW[endState] = 1;
+        s = endState + 1;
+      } else {
+        stayW[endState] = 1;
+      }
     }
   }
 
-  // Exact line solve: fills this.lineOut[0..L) with the value every valid
-  // placement agrees on (UNKNOWN where placements disagree). Returns false
-  // when no placement fits the known cells. Works with explicit lists of
-  // reachable automaton states per position, forward and backward.
-  solveLine(line, cells, L) {
-    if (++this.work > this.budget) {
-      this.outOfBudget = true;
-      return false;
+  const nw = (S + 31) >>> 5;
+  const mStayW = new Int32Array(Math.max(3, nw));
+  const mStepW = new Int32Array(Math.max(3, nw));
+  const mStepB = new Int32Array(Math.max(3, nw));
+  const mAcc = new Int32Array(Math.max(3, nw));
+
+  for (let s = 0; s < S; s++) {
+    const w = s >>> 5;
+    const bit = 1 << (s & 31);
+    if (stayW[s]) mStayW[w] |= bit;
+    if (stepW[s]) mStepW[w] |= bit;
+    if (stepB[s]) mStepB[w] |= bit;
+  }
+  const acc = S - 1;
+  mAcc[acc >>> 5] |= 1 << (acc & 31);
+
+  return {
+    id,
+    isRow,
+    len,
+    start,
+    step,
+    clues,
+    sumB,
+    S,
+    slack,
+    stayW,
+    stepW,
+    stepB,
+    nw,
+    stayW0: mStayW[0], stayW1: mStayW[1], stayW2: mStayW[2],
+    stepW0: mStepW[0], stepW1: mStepW[1], stepW2: mStepW[2],
+    stepB0: mStepB[0], stepB1: mStepB[1], stepB2: mStepB[2],
+    acc0: mAcc[0], acc1: mAcc[1], acc2: mAcc[2],
+    mStayW,
+    mStepW,
+    mStepB,
+    mAcc,
+  };
+}
+
+function checkLine(line, grid) {
+  const { len, start, step, clues } = line;
+  let k = 0;
+  let run = 0;
+  let idx = start;
+  for (let i = 0; i < len; i++, idx += step) {
+    if (grid[idx] === 1) {
+      run++;
+    } else if (run > 0) {
+      if (k >= clues.length || clues[k] !== run) return false;
+      k++;
+      run = 0;
     }
-    const { onEmpty, onFilled, accept } = line;
-    const S = this.maxS;
-    const fwdStore = this.fwdStore;
-    const bwdStore = this.bwdStore;
-    const fwdCnt = this.fwdCnt;
-    const bwdCnt = this.bwdCnt;
-    const mark = this.mark;
-    // Forward pass: reachable states after each prefix.
-    fwdStore[0] = 0; // state (0,0)
-    fwdCnt[0] = 1;
-    for (let i = 0; i < L; i++) {
-      const c = cells[i];
-      const srcBase = i * S;
-      const dstBase = (i + 1) * S;
-      const srcN = fwdCnt[i];
-      let dstN = 0;
-      for (let n = 0; n < srcN; n++) {
-        const s = fwdStore[srcBase + n];
-        if (c !== FILLED) {
-          const t = onEmpty[s];
-          if (t >= 0 && !mark[t]) {
-            mark[t] = 1;
-            fwdStore[dstBase + dstN++] = t;
+  }
+  if (run > 0) {
+    if (k >= clues.length || clues[k] !== run) return false;
+    k++;
+  }
+  return k === clues.length;
+}
+
+// --- Core Solver Engine ---
+function createSolver(W, H, rowClues, colClues) {
+  const N = W * H;
+  const numLines = H + W;
+  const lines = new Array(numLines);
+  const maxDim = Math.max(W, H);
+  let maxS = 1;
+  let maxNw = 3;
+
+  for (let r = 0; r < H; r++) {
+    const ln = buildLine(r, true, W, r * W, 1, rowClues[r]);
+    lines[r] = ln;
+    if (ln.S > maxS) maxS = ln.S;
+    if (ln.nw > maxNw) maxNw = ln.nw;
+  }
+  for (let c = 0; c < W; c++) {
+    const ln = buildLine(H + c, false, H, c, W, colClues[c]);
+    lines[H + c] = ln;
+    if (ln.S > maxS) maxS = ln.S;
+    if (ln.nw > maxNw) maxNw = ln.nw;
+  }
+
+  const grid = new Int8Array(N).fill(-1);
+  const trail = new Int32Array(N);
+  let trailLen = 0;
+
+  const lineUnk = new Int32Array(numLines);
+  const lineBlack = new Int32Array(numLines);
+  const lineWeight = new Float64Array(numLines).fill(1.0);
+  for (let r = 0; r < H; r++) lineUnk[r] = W;
+  for (let c = 0; c < W; c++) lineUnk[H + c] = H;
+
+  // Deterministic min-heap dirty queue
+  const inQueue = new Uint8Array(numLines);
+  const heapLine = new Int32Array(numLines + 1);
+  const heapKey = new Float64Array(numLines + 1);
+  let heapSize = 0;
+
+  const linePriority = (id) => {
+    const u = lineUnk[id];
+    if (u === 0) return id * 1e-4;
+    return (u + lines[id].slack) * 1024 + id;
+  };
+
+  function enqueue(id) {
+    if (inQueue[id]) return;
+    inQueue[id] = 1;
+    let i = ++heapSize;
+    const key = linePriority(id);
+    while (i > 1) {
+      const p = i >>> 1;
+      if (heapKey[p] <= key) break;
+      heapLine[i] = heapLine[p];
+      heapKey[i] = heapKey[p];
+      i = p;
+    }
+    heapLine[i] = id;
+    heapKey[i] = key;
+  }
+
+  function dequeue() {
+    const top = heapLine[1];
+    inQueue[top] = 0;
+    const lastId = heapLine[heapSize];
+    const lastKey = heapKey[heapSize];
+    heapSize--;
+    if (heapSize > 0) {
+      let i = 1;
+      while (true) {
+        const l = i << 1;
+        if (l > heapSize) break;
+        const r = l + 1;
+        const c = r <= heapSize && heapKey[r] < heapKey[l] ? r : l;
+        if (lastKey <= heapKey[c]) break;
+        heapLine[i] = heapLine[c];
+        heapKey[i] = heapKey[c];
+        i = c;
+      }
+      heapLine[i] = lastId;
+      heapKey[i] = lastKey;
+    }
+    return top;
+  }
+
+  function clearQueue() {
+    for (let i = 1; i <= heapSize; i++) inQueue[heapLine[i]] = 0;
+    heapSize = 0;
+  }
+
+  function assign(idx, val, skipLine = -1) {
+    const cur = grid[idx];
+    if (cur !== -1) return cur === val;
+    grid[idx] = val;
+    trail[trailLen++] = idx;
+    const r = (idx / W) | 0;
+    const c = idx - r * W;
+    const colId = H + c;
+    lineUnk[r]--;
+    lineUnk[colId]--;
+    if (val === 1) {
+      lineBlack[r]++;
+      lineBlack[colId]++;
+    }
+    if (r !== skipLine) enqueue(r);
+    if (colId !== skipLine) enqueue(colId);
+    return true;
+  }
+
+  function undoTo(savedLen) {
+    while (trailLen > savedLen) {
+      const idx = trail[--trailLen];
+      const val = grid[idx];
+      grid[idx] = -1;
+      const r = (idx / W) | 0;
+      const colId = H + (idx - r * W);
+      lineUnk[r]++;
+      lineUnk[colId]++;
+      if (val === 1) {
+        lineBlack[r]--;
+        lineBlack[colId]--;
+      }
+    }
+  }
+
+  // Scratch buffers for exact 96-bit & general DFA
+  const f0Arr = new Int32Array(maxDim + 1);
+  const f1Arr = new Int32Array(maxDim + 1);
+  const f2Arr = new Int32Array(maxDim + 1);
+
+  const fGen = maxNw > 3 ? new Int32Array((maxDim + 1) * maxNw) : null;
+  const bGen = maxNw > 3 ? new Int32Array(maxNw) : null;
+  const cwGen = maxNw > 3 ? new Int32Array(maxNw) : null;
+  const cbGen = maxNw > 3 ? new Int32Array(maxNw) : null;
+
+  let totalWork = 0;
+
+  function solveLine96(ln) {
+    const {
+      id, len, start, step,
+      stayW0, stayW1, stayW2,
+      stepW0, stepW1, stepW2,
+      stepB0, stepB1, stepB2,
+      acc0, acc1, acc2,
+    } = ln;
+
+    let c0 = 1, c1 = 0, c2 = 0;
+    f0Arr[0] = 1; f1Arr[0] = 0; f2Arr[0] = 0;
+
+    let idx = start;
+    for (let i = 0; i < len; i++, idx += step) {
+      const cell = grid[idx];
+      let n0 = 0, n1 = 0, n2 = 0;
+      if (cell !== 1) {
+        const sw0 = c0 & stepW0, sw1 = c1 & stepW1, sw2 = c2 & stepW2;
+        n0 = (c0 & stayW0) | (sw0 << 1);
+        n1 = (c1 & stayW1) | (sw1 << 1) | (sw0 >>> 31);
+        n2 = (c2 & stayW2) | (sw2 << 1) | (sw1 >>> 31);
+      }
+      if (cell !== 0) {
+        const sb0 = c0 & stepB0, sb1 = c1 & stepB1, sb2 = c2 & stepB2;
+        n0 |= sb0 << 1;
+        n1 |= (sb1 << 1) | (sb0 >>> 31);
+        n2 |= (sb2 << 1) | (sb1 >>> 31);
+      }
+      if ((n0 | n1 | n2) === 0) return false;
+      c0 = n0; c1 = n1; c2 = n2;
+      f0Arr[i + 1] = n0;
+      f1Arr[i + 1] = n1;
+      f2Arr[i + 1] = n2;
+    }
+
+    let b0 = c0 & acc0, b1 = c1 & acc1, b2 = c2 & acc2;
+    if ((b0 | b1 | b2) === 0) return false;
+
+    idx = start + (len - 1) * step;
+    for (let i = len - 1; i >= 0; i--, idx -= step) {
+      const br0 = (b0 >>> 1) | (b1 << 31);
+      const br1 = (b1 >>> 1) | (b2 << 31);
+      const br2 = b2 >>> 1;
+
+      const cw0 = (b0 & stayW0) | (br0 & stepW0);
+      const cw1 = (b1 & stayW1) | (br1 & stepW1);
+      const cw2 = (b2 & stayW2) | (br2 & stepW2);
+
+      const cb0 = br0 & stepB0;
+      const cb1 = br1 & stepB1;
+      const cb2 = br2 & stepB2;
+
+      const p0 = f0Arr[i], p1 = f1Arr[i], p2 = f2Arr[i];
+      const cell = grid[idx];
+
+      if (cell === 0) {
+        b0 = p0 & cw0; b1 = p1 & cw1; b2 = p2 & cw2;
+        if ((b0 | b1 | b2) === 0) return false;
+      } else if (cell === 1) {
+        b0 = p0 & cb0; b1 = p1 & cb1; b2 = p2 & cb2;
+        if ((b0 | b1 | b2) === 0) return false;
+      } else {
+        const w0 = p0 & cw0, w1 = p1 & cw1, w2 = p2 & cw2;
+        const k0 = p0 & cb0, k1 = p1 & cb1, k2 = p2 & cb2;
+        const hasW = (w0 | w1 | w2) !== 0;
+        const hasB = (k0 | k1 | k2) !== 0;
+        if (!hasW && !hasB) return false;
+        if (hasW && !hasB) {
+          assign(idx, 0, id);
+          b0 = w0; b1 = w1; b2 = w2;
+        } else if (!hasW && hasB) {
+          assign(idx, 1, id);
+          b0 = k0; b1 = k1; b2 = k2;
+        } else {
+          b0 = w0 | k0; b1 = w1 | k1; b2 = w2 | k2;
+        }
+      }
+    }
+    return true;
+  }
+
+  function solveLineGen(ln) {
+    const { id, len, start, step, nw, mStayW, mStepW, mStepB, mAcc } = ln;
+    for (let w = 0; w < nw; w++) fGen[w] = 0;
+    fGen[0] = 1;
+
+    let idx = start;
+    for (let i = 0; i < len; i++, idx += step) {
+      const cell = grid[idx];
+      const curBase = i * nw;
+      const nxtBase = curBase + nw;
+      let any = 0;
+      let carryW = 0;
+      let carryB = 0;
+      for (let w = 0; w < nw; w++) {
+        const cv = fGen[curBase + w];
+        let nv = 0;
+        if (cell !== 1) {
+          const sw = cv & mStepW[w];
+          nv |= (cv & mStayW[w]) | (sw << 1) | carryW;
+          carryW = sw >>> 31;
+        }
+        if (cell !== 0) {
+          const sb = cv & mStepB[w];
+          nv |= (sb << 1) | carryB;
+          carryB = sb >>> 31;
+        }
+        fGen[nxtBase + w] = nv;
+        any |= nv;
+      }
+      if (any === 0) return false;
+    }
+
+    let any = 0;
+    const lastBase = len * nw;
+    for (let w = 0; w < nw; w++) {
+      const v = fGen[lastBase + w] & mAcc[w];
+      bGen[w] = v;
+      any |= v;
+    }
+    if (any === 0) return false;
+
+    idx = start + (len - 1) * step;
+    for (let i = len - 1; i >= 0; i--, idx -= step) {
+      let carry = 0;
+      for (let w = nw - 1; w >= 0; w--) {
+        const bv = bGen[w];
+        const br = (bv >>> 1) | carry;
+        carry = bv << 31;
+        cwGen[w] = (bv & mStayW[w]) | (br & mStepW[w]);
+        cbGen[w] = br & mStepB[w];
+      }
+      const pBase = i * nw;
+      const cell = grid[idx];
+      let hasW = 0, hasB = 0;
+      if (cell !== 1) {
+        for (let w = 0; w < nw; w++) hasW |= fGen[pBase + w] & cwGen[w];
+      }
+      if (cell !== 0) {
+        for (let w = 0; w < nw; w++) hasB |= fGen[pBase + w] & cbGen[w];
+      }
+      if (hasW === 0 && hasB === 0) return false;
+      if (cell === -1) {
+        if (hasW !== 0 && hasB === 0) {
+          assign(idx, 0, id);
+          for (let w = 0; w < nw; w++) bGen[w] = fGen[pBase + w] & cwGen[w];
+        } else if (hasW === 0 && hasB !== 0) {
+          assign(idx, 1, id);
+          for (let w = 0; w < nw; w++) bGen[w] = fGen[pBase + w] & cbGen[w];
+        } else {
+          for (let w = 0; w < nw; w++) bGen[w] = fGen[pBase + w] & (cwGen[w] | cbGen[w]);
+        }
+      } else if (cell === 0) {
+        for (let w = 0; w < nw; w++) bGen[w] = fGen[pBase + w] & cwGen[w];
+      } else {
+        for (let w = 0; w < nw; w++) bGen[w] = fGen[pBase + w] & cbGen[w];
+      }
+    }
+    return true;
+  }
+
+  function propagate(recordWeight = false) {
+    while (heapSize > 0) {
+      const id = dequeue();
+      const ln = lines[id];
+      if (ln.slack < 0) {
+        clearQueue();
+        return false;
+      }
+      if (lineBlack[id] > ln.sumB || lineBlack[id] + lineUnk[id] < ln.sumB) {
+        if (recordWeight) lineWeight[id] += 1.0;
+        clearQueue();
+        return false;
+      }
+      totalWork++;
+      const ok = ln.S <= 96 ? solveLine96(ln) : solveLineGen(ln);
+      if (!ok) {
+        if (recordWeight) lineWeight[id] += 1.0;
+        clearQueue();
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function verifyCurrentGrid() {
+    for (let i = 0; i < N; i++) {
+      if (grid[i] !== 0 && grid[i] !== 1) return false;
+    }
+    for (let id = 0; id < numLines; id++) {
+      if (!checkLine(lines[id], grid)) return false;
+    }
+    return true;
+  }
+
+  // --- Banded Exact Sum-Product Belief Propagation ---
+  const bpF = new Float64Array((maxDim + 1) * maxS);
+  const bpB1 = new Float64Array(maxS);
+  const bpB2 = new Float64Array(maxS);
+  const bpWW = new Float64Array(maxDim);
+  const bpWB = new Float64Array(maxDim);
+  const L_MAX = 12.0;
+
+  function bpLine(ln, otherMsg, fieldArr, selfMsg, damping) {
+    const { len, start, step, S, slack, stayW, stepW, stepB } = ln;
+    if (slack < 0) return false;
+
+    bpF[0] = 1.0;
+    let idx = start;
+    for (let i = 0; i < len; i++, idx += step) {
+      const cell = grid[idx];
+      let wW, wB;
+      if (cell === 0) {
+        wW = 1.0; wB = 0.0;
+      } else if (cell === 1) {
+        wW = 0.0; wB = 1.0;
+      } else {
+        let u = otherMsg[idx] + (fieldArr ? fieldArr[idx] : 0.0);
+        if (u > L_MAX) u = L_MAX;
+        else if (u < -L_MAX) u = -L_MAX;
+        wB = 1.0 / (1.0 + Math.exp(-u));
+        wW = 1.0 - wB;
+      }
+      bpWW[i] = wW;
+      bpWB[i] = wB;
+
+      const loC = i > slack ? i - slack : 0;
+      const hiC = i < S - 1 ? i : S - 1;
+      const loN = i + 1 > slack ? i + 1 - slack : 0;
+      const hiN = i + 1 < S - 1 ? i + 1 : S - 1;
+      const baseC = i * S;
+      const baseN = baseC + S;
+
+      for (let s = loN; s <= hiN; s++) bpF[baseN + s] = 0.0;
+
+      for (let s = loC; s <= hiC; s++) {
+        const v = bpF[baseC + s];
+        if (v === 0.0) continue;
+        if (wW > 0.0) {
+          if (stayW[s]) {
+            if (s >= loN) bpF[baseN + s] += v * wW;
+          } else if (stepW[s]) {
+            if (s + 1 <= hiN) bpF[baseN + s + 1] += v * wW;
           }
         }
-        if (c !== EMPTY) {
-          const t = onFilled[s];
-          if (t >= 0 && !mark[t]) {
-            mark[t] = 1;
-            fwdStore[dstBase + dstN++] = t;
+        if (wB > 0.0 && stepB[s]) {
+          if (s + 1 <= hiN) bpF[baseN + s + 1] += v * wB;
+        }
+      }
+
+      let sum = 0.0;
+      for (let s = loN; s <= hiN; s++) sum += bpF[baseN + s];
+      if (!(sum > 0.0)) return false;
+      const inv = 1.0 / sum;
+      for (let s = loN; s <= hiN; s++) bpF[baseN + s] *= inv;
+    }
+
+    let bNext = bpB1;
+    let bCurr = bpB2;
+    bNext[S - 1] = 1.0;
+
+    idx = start + (len - 1) * step;
+    for (let i = len - 1; i >= 0; i--, idx -= step) {
+      const loC = i > slack ? i - slack : 0;
+      const hiC = i < S - 1 ? i : S - 1;
+      const loN = i + 1 > slack ? i + 1 - slack : 0;
+      const hiN = i + 1 < S - 1 ? i + 1 : S - 1;
+      const baseC = i * S;
+      const wW = bpWW[i];
+      const wB = bpWB[i];
+
+      let extW = 0.0;
+      let extB = 0.0;
+      let bSum = 0.0;
+
+      for (let s = loC; s <= hiC; s++) {
+        let bw = 0.0;
+        if (stayW[s]) {
+          if (s >= loN) bw = bNext[s];
+        } else if (stepW[s]) {
+          if (s + 1 <= hiN) bw = bNext[s + 1];
+        }
+        const bb = stepB[s] && s + 1 <= hiN ? bNext[s + 1] : 0.0;
+        const fv = bpF[baseC + s];
+        if (fv > 0.0) {
+          extW += fv * bw;
+          extB += fv * bb;
+        }
+        const bc = bw * wW + bb * wB;
+        bCurr[s] = bc;
+        bSum += bc;
+      }
+
+      if (grid[idx] === -1) {
+        if (extW + extB > 0.0) {
+          let newU;
+          if (extB <= 0.0) newU = -L_MAX;
+          else if (extW <= 0.0) newU = L_MAX;
+          else {
+            newU = Math.log(extB / extW);
+            if (newU > L_MAX) newU = L_MAX;
+            else if (newU < -L_MAX) newU = -L_MAX;
+          }
+          selfMsg[idx] = (1.0 - damping) * selfMsg[idx] + damping * newU;
+        }
+      }
+
+      if (bSum > 0.0) {
+        const inv = 1.0 / bSum;
+        for (let s = loC; s <= hiC; s++) bCurr[s] *= inv;
+      }
+      const tmp = bNext;
+      bNext = bCurr;
+      bCurr = tmp;
+    }
+    return true;
+  }
+
+  function bpSweep(uR, uC, fieldArr, damping) {
+    for (let r = 0; r < H; r++) {
+      if (lineUnk[r] > 0) {
+        if (!bpLine(lines[r], uC, fieldArr, uR, damping)) return false;
+      }
+    }
+    for (let c = 0; c < W; c++) {
+      if (lineUnk[H + c] > 0) {
+        if (!bpLine(lines[H + c], uR, fieldArr, uC, damping)) return false;
+      }
+    }
+    return true;
+  }
+
+  // --- FP2 Intersection Probing (Root Preprocessing for Small/Medium) ---
+  function rootProbe(workLimit) {
+    const startWork = totalWork;
+    const probeStamp = new Int32Array(N);
+    const probeVal = new Int8Array(N);
+    let curStamp = 0;
+    const commonCell = new Int32Array(N);
+    const commonVal = new Int8Array(N);
+
+    const order = [];
+    for (let idx = 0; idx < N; idx++) {
+      if (grid[idx] === -1) order.push(idx);
+    }
+
+    let improved = true;
+    while (improved && trailLen < N && totalWork - startWork < workLimit) {
+      improved = false;
+      order.sort((a, b) => {
+        const ra = (a / W) | 0, ca = a - ra * W;
+        const rb = (b / W) | 0, cb = b - rb * W;
+        const sa = Math.min(lineUnk[ra] + lines[ra].slack, lineUnk[H + ca] + lines[H + ca].slack);
+        const sb = Math.min(lineUnk[rb] + lines[rb].slack, lineUnk[H + cb] + lines[H + cb].slack);
+        return sa !== sb ? sa - sb : a - b;
+      });
+
+      for (let oi = 0; oi < order.length; oi++) {
+        if (trailLen === N || totalWork - startWork >= workLimit) break;
+        const idx = order[oi];
+        if (grid[idx] !== -1) continue;
+
+        const baseLen = trailLen;
+        const ok1 = assign(idx, 1) && propagate(false);
+        if (!ok1) {
+          undoTo(baseLen);
+          if (!assign(idx, 0) || !propagate(false)) return false;
+          improved = true;
+          continue;
+        }
+        if (trailLen === N) return true;
+
+        curStamp++;
+        for (let t = baseLen; t < trailLen; t++) {
+          const c = trail[t];
+          probeStamp[c] = curStamp;
+          probeVal[c] = grid[c];
+        }
+        undoTo(baseLen);
+
+        const ok0 = assign(idx, 0) && propagate(false);
+        if (!ok0) {
+          undoTo(baseLen);
+          if (!assign(idx, 1) || !propagate(false)) return false;
+          improved = true;
+          continue;
+        }
+        if (trailLen === N) return true;
+
+        let nCommon = 0;
+        for (let t = baseLen; t < trailLen; t++) {
+          const c = trail[t];
+          if (probeStamp[c] === curStamp && probeVal[c] === grid[c]) {
+            commonCell[nCommon] = c;
+            commonVal[nCommon] = grid[c];
+            nCommon++;
+          }
+        }
+        undoTo(baseLen);
+
+        if (nCommon > 0) {
+          for (let k = 0; k < nCommon; k++) {
+            if (!assign(commonCell[k], commonVal[k])) return false;
+          }
+          if (!propagate(false)) return false;
+          improved = true;
+        }
+      }
+    }
+    return true;
+  }
+
+  // --- Iterative Dom/Wdeg + BP-Guided Trail DFS with Luby Restarts ---
+  const stCell = new Int32Array(N + 1);
+  const stVal = new Int8Array(N + 1);
+  const stPhase = new Int8Array(N + 1);
+  const stTrail = new Int32Array(N + 1);
+
+  function dfsSolve(workBudget, bpBias, restartBase = 48) {
+    const rootLen = trailLen;
+    const workLimit = totalWork + workBudget;
+    let sp = 0;
+    let conflicts = 0;
+    let restartIdx = 0;
+    let nextRestart = restartBase * luby(0);
+
+    while (totalWork < workLimit) {
+      if (trailLen === N) return verifyCurrentGrid();
+
+      let bestCell = -1;
+      let bestScore = -1.0;
+      for (let r = 0; r < H; r++) {
+        const ur = lineUnk[r];
+        if (ur === 0) continue;
+        const wr = lineWeight[r];
+        const tr = 1.0 / (ur + lines[r].slack * 0.5 + 1.0);
+        const rowOff = r * W;
+        for (let c = 0; c < W; c++) {
+          const idx = rowOff + c;
+          if (grid[idx] !== -1) continue;
+          const colId = H + c;
+          const tc = 1.0 / (lineUnk[colId] + lines[colId].slack * 0.5 + 1.0);
+          let sc = (wr + lineWeight[colId]) * (tr + tc);
+          if (bpBias) {
+            const b = bpBias[idx];
+            sc *= 1.0 + 0.15 * (b < 0 ? -b : b);
+          }
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestCell = idx;
           }
         }
       }
-      for (let n = 0; n < dstN; n++) mark[fwdStore[dstBase + n]] = 0;
-      fwdCnt[i + 1] = dstN;
-      if (dstN === 0) return false;
-    }
-    // Seed the backward pass with accepting states reachable at the end.
-    const endBase = L * S;
-    let endN = 0;
-    for (let n = 0; n < fwdCnt[L]; n++) {
-      const s = fwdStore[endBase + n];
-      if (accept[s]) bwdStore[endBase + endN++] = s;
-    }
-    if (endN === 0) return false;
-    bwdCnt[L] = endN;
-    // Backward pass: states at position i that can still complete.
-    for (let i = L - 1; i >= 0; i--) {
-      const c = cells[i];
-      const srcBase = i * S;
-      const dstBase = (i + 1) * S;
-      const dstN = bwdCnt[i + 1];
-      for (let n = 0; n < dstN; n++) mark[bwdStore[dstBase + n]] = 1;
-      let nOut = 0;
-      const srcN = fwdCnt[i];
-      for (let n = 0; n < srcN; n++) {
-        const s = fwdStore[srcBase + n];
-        let ok = false;
-        if (c !== FILLED) {
-          const t = onEmpty[s];
-          if (t >= 0 && mark[t]) ok = true;
-        }
-        if (!ok && c !== EMPTY) {
-          const t = onFilled[s];
-          if (t >= 0 && mark[t]) ok = true;
-        }
-        if (ok) bwdStore[srcBase + nOut++] = s;
+
+      if (bestCell === -1) return verifyCurrentGrid();
+
+      let prefVal;
+      if (bpBias && bpBias[bestCell] !== 0) {
+        prefVal = bpBias[bestCell] > 0 ? 1 : 0;
+      } else {
+        const r = (bestCell / W) | 0;
+        const colId = H + (bestCell - r * W);
+        const remB = (lines[r].sumB - lineBlack[r]) + (lines[colId].sumB - lineBlack[colId]);
+        const remU = lineUnk[r] + lineUnk[colId];
+        prefVal = remB * 2 >= remU ? 1 : 0;
       }
-      for (let n = 0; n < dstN; n++) mark[bwdStore[dstBase + n]] = 0;
-      bwdCnt[i] = nOut;
-      if (nOut === 0) return false;
-    }
-    // Per-cell possibilities from forward states x backward states.
-    const out = this.lineOut;
-    for (let i = 0; i < L; i++) {
-      const c = cells[i];
-      if (c !== UNKNOWN) {
-        out[i] = c;
+
+      stCell[sp] = bestCell;
+      stVal[sp] = prefVal;
+      stPhase[sp] = 0;
+      stTrail[sp] = trailLen;
+      sp++;
+
+      if (assign(bestCell, prefVal) && propagate(true)) {
         continue;
       }
-      const srcBase = i * S;
-      const dstBase = (i + 1) * S;
-      const dstN = bwdCnt[i + 1];
-      for (let n = 0; n < dstN; n++) mark[bwdStore[dstBase + n]] = 1;
-      let canF = false;
-      let canE = false;
-      const srcN = fwdCnt[i];
-      for (let n = 0; n < srcN && !(canF && canE); n++) {
-        const s = fwdStore[srcBase + n];
-        if (!canE) {
-          const t = onEmpty[s];
-          if (t >= 0 && mark[t]) canE = true;
-        }
-        if (!canF) {
-          const t = onFilled[s];
-          if (t >= 0 && mark[t]) canF = true;
-        }
-      }
-      for (let n = 0; n < dstN; n++) mark[bwdStore[dstBase + n]] = 0;
-      if (!canF && !canE) return false;
-      out[i] = canF && canE ? UNKNOWN : canF ? FILLED : EMPTY;
-    }
-    return true;
-  }
 
-  // Propagate from the seeded dirty lines to a fixed point. Returns false on
-  // contradiction (or budget exhaustion, flagged in this.outOfBudget).
-  // seedRows/seedCols are arrays of line indices (or null); allLines seeds
-  // every line.
-  propagate(seedRows, seedCols, allLines) {
-    const { W, H, grid, queue, inQueue } = this;
-    queue.length = 0;
-    let qh = 0;
-    const push = (code) => {
-      if (!inQueue[code]) {
-        inQueue[code] = 1;
-        queue.push(code);
+      conflicts++;
+      if (conflicts >= nextRestart && sp > 1) {
+        undoTo(rootLen);
+        sp = 0;
+        restartIdx++;
+        nextRestart = conflicts + restartBase * luby(restartIdx);
+        if ((restartIdx & 7) === 0) {
+          for (let id = 0; id < numLines; id++) lineWeight[id] = 1.0 + (lineWeight[id] - 1.0) * 0.85;
+        }
+        continue;
       }
-    };
-    if (allLines) {
-      for (let y = 0; y < H; y++) push(y);
-      for (let x = 0; x < W; x++) push(H + x);
-    } else {
-      if (seedRows) for (const y of seedRows) push(y);
-      if (seedCols) for (const x of seedCols) push(H + x);
-    }
-    const cells = this.lineCells;
-    const out = this.lineOut;
-    while (qh < queue.length) {
-      const code = queue[qh++];
-      inQueue[code] = 0;
-      if (code < H) {
-        const y = code;
-        if (this.rowUnk[y] === 0) {
-          // Fully known row: verify it directly (cheap, and catches a row
-          // completed by column solves since it was last queued).
-          if (!this.checkFullRow(y)) return this.fail(qh);
-          continue;
-        }
-        const base = y * W;
-        for (let x = 0; x < W; x++) cells[x] = grid[base + x];
-        if (!this.solveLine(this.rowLines[y], cells, W)) return this.fail(qh);
-        for (let x = 0; x < W; x++) {
-          if (out[x] !== cells[x]) {
-            this.setCell(base + x, out[x]);
-            push(H + x);
-          }
-        }
-      } else {
-        const x = code - H;
-        if (this.colUnk[x] === 0) {
-          if (!this.checkFullCol(x)) return this.fail(qh);
-          continue;
-        }
-        for (let y = 0; y < H; y++) cells[y] = grid[y * W + x];
-        if (!this.solveLine(this.colLines[x], cells, H)) return this.fail(qh);
-        for (let y = 0; y < H; y++) {
-          if (out[y] !== cells[y]) {
-            this.setCell(y * W + x, out[y]);
-            push(y);
-          }
-        }
-      }
-    }
-    return true;
-  }
 
-  fail(qh) {
-    // Clear in-queue flags for lines still queued so the next propagate
-    // call starts clean.
-    for (let i = qh; i < this.queue.length; i++) this.inQueue[this.queue[i]] = 0;
+      let recovered = false;
+      while (sp > 0) {
+        const d = sp - 1;
+        undoTo(stTrail[d]);
+        if (stPhase[d] === 0) {
+          stPhase[d] = 1;
+          if (totalWork >= workLimit) {
+            undoTo(rootLen);
+            return false;
+          }
+          if (assign(stCell[d], 1 - stVal[d]) && propagate(true)) {
+            recovered = true;
+            break;
+          }
+          conflicts++;
+          sp--;
+        } else {
+          sp--;
+        }
+      }
+      if (!recovered) {
+        undoTo(rootLen);
+        return false;
+      }
+    }
+
+    undoTo(rootLen);
     return false;
   }
 
-  checkFullRow(y) {
-    const { W, grid } = this;
-    const clue = this.rowLines[y].clue;
-    let j = 0;
-    let run = 0;
-    const base = y * W;
-    for (let x = 0; x < W; x++) {
-      if (grid[base + x] === FILLED) run++;
-      else if (run > 0) {
-        if (clue[j++] !== run) return false;
-        run = 0;
-      }
-    }
-    if (run > 0 && clue[j++] !== run) return false;
-    return j === clue.length;
-  }
+  // --- Exact Subgrid Repair from Nearly-Valid RBP Candidate ---
+  function trySubgridRepair(cand, confArr, bpBias) {
+    const rootLen = trailLen;
+    const badRow = new Uint8Array(H);
+    const badCol = new Uint8Array(W);
+    for (let r = 0; r < H; r++) if (!checkLine(lines[r], cand)) badRow[r] = 1;
+    for (let c = 0; c < W; c++) if (!checkLine(lines[H + c], cand)) badCol[c] = 1;
 
-  checkFullCol(x) {
-    const { W, H, grid } = this;
-    const clue = this.colLines[x].clue;
-    let j = 0;
-    let run = 0;
-    for (let y = 0; y < H; y++) {
-      if (grid[y * W + x] === FILLED) run++;
-      else if (run > 0) {
-        if (clue[j++] !== run) return false;
-        run = 0;
-      }
+    const goodUnknowns = [];
+    for (let idx = 0; idx < N; idx++) {
+      if (grid[idx] !== -1) continue;
+      const r = (idx / W) | 0;
+      const c = idx - r * W;
+      if (!badRow[r] && !badCol[c]) goodUnknowns.push(idx);
     }
-    if (run > 0 && clue[j++] !== run) return false;
-    return j === clue.length;
-  }
+    goodUnknowns.sort((a, b) => (confArr[b] !== confArr[a] ? confArr[b] - confArr[a] : a - b));
 
-  verify() {
-    for (let y = 0; y < this.H; y++) if (!this.checkFullRow(y)) return false;
-    for (let x = 0; x < this.W; x++) if (!this.checkFullCol(x)) return false;
-    return true;
-  }
-
-  // Pick the branch cell: in the line with the fewest unknowns, the cell
-  // whose perpendicular line has the fewest unknowns. Deterministic ties
-  // break toward rows before columns, then lowest index.
-  pickBranchCell() {
-    const { W, H, grid, rowUnk, colUnk } = this;
-    let bestLine = -1;
-    let bestCount = Infinity;
-    let bestIsRow = true;
-    for (let y = 0; y < H; y++) {
-      const n = rowUnk[y];
-      if (n > 0 && n < bestCount) {
-        bestCount = n;
-        bestLine = y;
-        bestIsRow = true;
-      }
-    }
-    for (let x = 0; x < W; x++) {
-      const n = colUnk[x];
-      if (n > 0 && n < bestCount) {
-        bestCount = n;
-        bestLine = x;
-        bestIsRow = false;
-      }
-    }
-    if (bestLine < 0) return -1;
-    let bestCell = -1;
-    let bestPerp = Infinity;
-    if (bestIsRow) {
-      const y = bestLine;
-      const base = y * W;
-      for (let x = 0; x < W; x++) {
-        if (grid[base + x] === UNKNOWN && colUnk[x] < bestPerp) {
-          bestPerp = colUnk[x];
-          bestCell = base + x;
+    const keepFractions = [1.0, 0.90, 0.72, 0.55];
+    for (let fi = 0; fi < keepFractions.length; fi++) {
+      const keepCount = Math.floor(goodUnknowns.length * keepFractions[fi]);
+      let ok = true;
+      for (let i = 0; i < keepCount; i++) {
+        const idx = goodUnknowns[i];
+        if (!assign(idx, cand[idx])) {
+          ok = false;
+          break;
         }
       }
-    } else {
-      const x = bestLine;
-      for (let y = 0; y < H; y++) {
-        const idx = y * W + x;
-        if (grid[idx] === UNKNOWN && rowUnk[y] < bestPerp) {
-          bestPerp = rowUnk[y];
-          bestCell = idx;
-        }
+      if (ok && propagate(false)) {
+        if (trailLen === N && verifyCurrentGrid()) return true;
+        if (dfsSolve(28000, bpBias, 32)) return true;
       }
+      undoTo(rootLen);
     }
-    return bestCell;
+    return false;
   }
 
-  // Probing: try both values (propagation only) on unknown cells in lines
-  // with at most maxLineUnk unknowns; a value that contradicts forces the
-  // other, and cells both trials deduce alike are set. Repeats until a full
-  // pass forces nothing or the work cap is spent.
-  // Returns 'solved' | 'contradiction' | 'stuck'.
-  probePass(maxLineUnk, workCap) {
-    const { W, H, grid, rowUnk, colUnk } = this;
-    const workStart = this.work;
-    let forced = true;
-    while (forced) {
-      forced = false;
-      // Candidate cells, most constrained first: by (row unknowns + column
-      // unknowns, index), snapshotted at the start of the pass.
-      const cand = [];
-      for (let y = 0; y < H; y++) {
-        if (rowUnk[y] === 0 || rowUnk[y] > maxLineUnk) continue;
-        const base = y * W;
-        for (let x = 0; x < W; x++) {
-          if (grid[base + x] === UNKNOWN) cand.push(base + x);
+  // --- Multi-Schedule Reinforced Belief Propagation (RBP) ---
+  function runRBP(seed) {
+    const uR = new Float64Array(N);
+    const uC = new Float64Array(N);
+    const f = new Float64Array(N);
+    const cand = new Int8Array(N);
+    const bestCand = new Int8Array(N);
+    const bestConf = new Float64Array(N);
+    const bpBias = new Float64Array(N);
+    const rootLen = trailLen;
+
+    const schedules = [
+      { sweeps: 95, damp: 0.48, noise: 0.02, a0: 0.00, a1: 0.98, rho: 0.08, fMax: 4.5 },
+      { sweeps: 95, damp: 0.45, noise: 0.08, a0: 0.08, a1: 1.03, rho: 0.10, fMax: 5.0 },
+      { sweeps: 95, damp: 0.36, noise: 0.05, a0: 0.00, a1: 0.96, rho: 0.06, fMax: 4.2 },
+      { sweeps: 90, damp: 0.50, noise: 0.15, a0: 0.12, a1: 1.05, rho: 0.12, fMax: 5.5 },
+      { sweeps: 90, damp: 0.44, noise: 0.06, a0: 0.04, a1: 1.00, rho: 0.09, fMax: 4.6 },
+      { sweeps: 90, damp: 0.52, noise: 0.12, a0: 0.10, a1: 1.04, rho: 0.11, fMax: 5.0 },
+    ];
+
+    const rng = makeRng(seed ^ 0x9e3779b9);
+
+    for (let si = 0; si < schedules.length; si++) {
+      const sc = schedules[si];
+      uR.fill(0.0);
+      uC.fill(0.0);
+      for (let idx = 0; idx < N; idx++) {
+        f[idx] = grid[idx] === -1 ? (rng() * 2.0 - 1.0) * sc.noise : 0.0;
+      }
+
+      let bestViol = numLines + 1;
+      let stall = 0;
+
+      for (let t = 0; t < sc.sweeps; t++) {
+        if (!bpSweep(uR, uC, f, sc.damp)) break;
+
+        const frac = t / Math.max(1, sc.sweeps - 1);
+        const alpha = sc.a0 + (sc.a1 - sc.a0) * frac;
+        const fMax = sc.fMax;
+
+        for (let idx = 0; idx < N; idx++) {
+          if (grid[idx] !== -1) continue;
+          const h = uR[idx] + uC[idx] + f[idx];
+          let nf = (1.0 - sc.rho) * f[idx] + sc.rho * alpha * h;
+          if (nf > fMax) nf = fMax;
+          else if (nf < -fMax) nf = -fMax;
+          f[idx] = nf;
+        }
+
+        if (t >= 12 && (t % 3 === 0 || t === sc.sweeps - 1)) {
+          for (let idx = 0; idx < N; idx++) {
+            const g = grid[idx];
+            cand[idx] = g !== -1 ? g : (uR[idx] + uC[idx] + f[idx] >= 0.0 ? 1 : 0);
+          }
+          let viol = 0;
+          for (let id = 0; id < numLines; id++) {
+            if (!checkLine(lines[id], cand)) viol++;
+          }
+          if (viol === 0) {
+            for (let idx = 0; idx < N; idx++) {
+              if (grid[idx] === -1) assign(idx, cand[idx]);
+            }
+            if (verifyCurrentGrid()) return true;
+            undoTo(rootLen);
+          }
+          if (viol < bestViol) {
+            bestViol = viol;
+            stall = 0;
+            bestCand.set(cand);
+            for (let idx = 0; idx < N; idx++) {
+              const s = uR[idx] + uC[idx];
+              bestConf[idx] = s < 0 ? -s : s;
+              bpBias[idx] = s;
+            }
+          } else {
+            stall++;
+          }
+          if (bestViol <= 24 && stall >= 5) break;
         }
       }
-      cand.sort((a, b) => {
-        const ay = (a / W) | 0;
-        const by = (b / W) | 0;
-        const ka = rowUnk[ay] + colUnk[a - ay * W];
-        const kb = rowUnk[by] + colUnk[b - by * W];
-        return ka - kb || a - b;
+
+      if (bestViol <= 28) {
+        if (trySubgridRepair(bestCand, bestConf, bpBias)) return true;
+      }
+    }
+    return false;
+  }
+
+  // --- Independent-Batch Warm-Started BP-Guided Decimation (BPD) ---
+  function runBPD(initSweeps, warmSweeps, maxSweeps, workBudget, damp) {
+    const rootLen = trailLen;
+    const workLimit = totalWork + workBudget;
+    const uR = new Float64Array(N);
+    const uC = new Float64Array(N);
+    const rowUsed = new Uint8Array(H);
+    const colUsed = new Uint8Array(W);
+    const unkList = [];
+
+    let sweepsUsed = 0;
+    for (let t = 0; t < initSweeps; t++) {
+      if (!bpSweep(uR, uC, null, damp)) return false;
+      sweepsUsed++;
+    }
+
+    while (trailLen < N && sweepsUsed < maxSweeps && totalWork < workLimit) {
+      unkList.length = 0;
+      for (let idx = 0; idx < N; idx++) {
+        if (grid[idx] === -1) unkList.push(idx);
+      }
+      if (unkList.length === 0) break;
+
+      unkList.sort((a, b) => {
+        const ca = Math.abs(uR[a] + uC[a]);
+        const cb = Math.abs(uR[b] + uC[b]);
+        return cb !== ca ? cb - ca : a - b;
       });
-      for (const cell of cand) {
-        if (grid[cell] !== UNKNOWN) continue;
-        if (this.work - workStart > workCap || this.outOfBudget) return 'stuck';
-        const y = (cell / W) | 0;
-        const x = cell - y * W;
-        // Try FILLED, remembering every cell the trial deduces.
-        let cp = this.trail.length;
-        this.setCell(cell, FILLED);
-        let okF = this.propagate([y], [x], false);
-        const solvedF = okF && this.totalUnk === 0;
-        if (solvedF) return 'solved';
-        const tick = ++this.probeTick;
-        if (okF) {
-          for (let i = cp; i < this.trail.length; i++) {
-            const idx = this.trail[i];
-            this.probeStamp[idx] = tick;
-            this.probeVal[idx] = grid[idx];
-          }
-        }
-        this.undoTo(cp);
-        if (this.outOfBudget) return 'stuck';
-        if (!okF) {
-          // FILLED impossible: force EMPTY.
-          this.setCell(cell, EMPTY);
-          if (!this.propagate([y], [x], false)) return this.outOfBudget ? 'stuck' : 'contradiction';
-          if (this.totalUnk === 0) return 'solved';
-          forced = true;
-          continue;
-        }
-        // Try EMPTY; cells both trials deduce the same way are forced.
-        cp = this.trail.length;
-        this.setCell(cell, EMPTY);
-        let okE = this.propagate([y], [x], false);
-        const solvedE = okE && this.totalUnk === 0;
-        if (solvedE) return 'solved';
-        let common = null;
-        if (okE) {
-          common = [];
-          for (let i = cp; i < this.trail.length; i++) {
-            const idx = this.trail[i];
-            if (idx !== cell && this.probeStamp[idx] === tick && this.probeVal[idx] === grid[idx]) {
-              common.push(idx, grid[idx]);
-            }
-          }
-        }
-        this.undoTo(cp);
-        if (this.outOfBudget) return 'stuck';
-        if (!okE) {
-          this.setCell(cell, FILLED);
-          if (!this.propagate([y], [x], false)) return this.outOfBudget ? 'stuck' : 'contradiction';
-          if (this.totalUnk === 0) return 'solved';
-          forced = true;
-        } else if (common !== null && common.length > 0) {
-          const seedRows = [];
-          const seedCols = [];
-          for (let i = 0; i < common.length; i += 2) {
-            const idx = common[i];
-            if (grid[idx] === UNKNOWN) {
-              this.setCell(idx, common[i + 1]);
-              const cy = (idx / W) | 0;
-              seedRows.push(cy);
-              seedCols.push(idx - cy * W);
-            }
-          }
-          if (!this.propagate(seedRows, seedCols, false)) return this.outOfBudget ? 'stuck' : 'contradiction';
-          if (this.totalUnk === 0) return 'solved';
-          forced = true;
-        }
-      }
-    }
-    return 'stuck';
-  }
 
-  dfs(probeUnkMax, probeWorkCap) {
-    if (this.outOfBudget) return false;
-    if (this.totalUnk === 0) return this.verify();
-    // Probing pays off once the grid is fairly settled; on a loose grid it
-    // burns work without forcing anything, so skip it there.
-    if (this.totalUnk <= probeUnkMax) {
-      const r = this.probePass(1000000, probeWorkCap);
-      if (r === 'solved') return this.verify();
-      if (r === 'contradiction' || this.outOfBudget) return false;
-      if (this.totalUnk === 0) return this.verify();
-    }
-    const cell = this.pickBranchCell();
-    if (cell < 0) return this.verify();
-    const y = (cell / this.W) | 0;
-    const x = cell - y * this.W;
-    // Value order: try the value the row's clue density favours first.
-    let sum = 0;
-    for (const v of this.rowLines[y].clue) sum += v;
-    const first = sum * 2 >= this.W ? FILLED : EMPTY;
-    const second = first === FILLED ? EMPTY : FILLED;
-    for (const v of [first, second]) {
-      const cp = this.trail.length;
-      this.setCell(cell, v);
-      if (this.propagate([y], [x], false) && this.dfs(probeUnkMax, probeWorkCap)) {
-        return true;
+      const batchTarget = Math.max(1, Math.min(12, (unkList.length / 130) | 0));
+      rowUsed.fill(0);
+      colUsed.fill(0);
+
+      let fixedInBatch = 0;
+      let hitDeadEnd = false;
+
+      for (let i = 0; i < unkList.length && fixedInBatch < batchTarget; i++) {
+        const idx = unkList[i];
+        if (grid[idx] !== -1) continue;
+        const r = (idx / W) | 0;
+        const c = idx - r * W;
+        if (fixedInBatch > 0 && (rowUsed[r] || colUsed[c])) continue;
+
+        const pref = uR[idx] + uC[idx] >= 0.0 ? 1 : 0;
+        const saved = trailLen;
+        if (assign(idx, pref) && propagate(true)) {
+          rowUsed[r] = 1;
+          colUsed[c] = 1;
+          fixedInBatch++;
+        } else {
+          undoTo(saved);
+          if (assign(idx, 1 - pref) && propagate(true)) {
+            rowUsed[r] = 1;
+            colUsed[c] = 1;
+            fixedInBatch++;
+            break;
+          } else {
+            undoTo(saved);
+            hitDeadEnd = true;
+            break;
+          }
+        }
+        if (trailLen === N) return verifyCurrentGrid();
       }
-      this.undoTo(cp);
-      if (this.outOfBudget) return false;
+
+      if (hitDeadEnd) {
+        undoTo(rootLen);
+        return false;
+      }
+
+      if (N - trailLen <= 450) {
+        const bias = new Float64Array(N);
+        for (let idx = 0; idx < N; idx++) bias[idx] = uR[idx] + uC[idx];
+        if (dfsSolve(50000, bias, 32)) return true;
+        undoTo(rootLen);
+        return false;
+      }
+
+      for (let t = 0; t < warmSweeps && sweepsUsed < maxSweeps; t++) {
+        if (!bpSweep(uR, uC, null, damp)) {
+          undoTo(rootLen);
+          return false;
+        }
+        sweepsUsed++;
+      }
     }
+
+    if (trailLen === N && verifyCurrentGrid()) return true;
+    const bias = new Float64Array(N);
+    for (let idx = 0; idx < N; idx++) bias[idx] = uR[idx] + uC[idx];
+    if (dfsSolve(40000, bias, 32)) return true;
+    undoTo(rootLen);
     return false;
   }
 
-  // Solve within the given line-solve budget: root propagation, a root
-  // probing phase (the main engine on loose puzzles), then DFS. Returns a
-  // full solution when solved, else the root partial grid.
-  solve(budget, rootProbeCap, probeUnkMax, probeWorkCap) {
-    this.budget = budget;
-    if (!this.propagate(null, null, true)) {
-      return { grid: this.grid, solved: false };
+  // --- Main Solve Orchestrator ---
+  function solve() {
+    for (let id = 0; id < numLines; id++) enqueue(id);
+    if (!propagate(false)) return { solved: false, grid };
+    if (trailLen === N && verifyCurrentGrid()) return { solved: true, grid };
+
+    const seed = fnv1a(W, H, rowClues, colClues);
+
+    if (N <= 2600) {
+      const probeBudget = N <= 900 ? 25000 : 65000;
+      if (!rootProbe(probeBudget)) return { solved: false, grid };
+      if (trailLen === N && verifyCurrentGrid()) return { solved: true, grid };
+
+      const uR = new Float64Array(N);
+      const uC = new Float64Array(N);
+      for (let t = 0; t < 18; t++) {
+        if (!bpSweep(uR, uC, null, 0.5)) break;
+      }
+      const bpBias = new Float64Array(N);
+      for (let idx = 0; idx < N; idx++) bpBias[idx] = uR[idx] + uC[idx];
+
+      const dfsBudget = N <= 900 ? 250000 : 700000;
+      if (dfsSolve(dfsBudget, bpBias, 48)) return { solved: true, grid };
+
+      if (runRBP(seed)) return { solved: true, grid };
+      return { solved: false, grid };
     }
-    if (this.totalUnk === 0) {
-      return { grid: this.grid, solved: this.verify() };
+
+    // Large tier (60-70 hard phase-transition puzzles)
+    if (runRBP(seed)) return { solved: true, grid };
+
+    if (runBPD(24, 3, 210, 80000, 0.50)) return { solved: true, grid };
+    if (runBPD(28, 3, 210, 80000, 0.38)) return { solved: true, grid };
+
+    const uR = new Float64Array(N);
+    const uC = new Float64Array(N);
+    for (let t = 0; t < 20; t++) {
+      if (!bpSweep(uR, uC, null, 0.45)) break;
     }
-    const pr = this.probePass(1000000, rootProbeCap);
-    if (pr === 'solved') return { grid: this.grid, solved: this.verify() };
-    if (pr === 'contradiction') return { grid: this.grid, solved: false };
-    if (this.totalUnk === 0) {
-      return { grid: this.grid, solved: this.verify() };
-    }
-    const rootCheckpoint = this.trail.length;
-    const rootGrid = this.grid.slice();
-    const solved = this.dfs(probeUnkMax, probeWorkCap);
-    if (solved) return { grid: this.grid, solved: true };
-    // Fall back to the root partial grid (valid format, unknowns as '.').
-    this.undoTo(rootCheckpoint);
-    this.grid.set(rootGrid);
-    return { grid: this.grid, solved: false };
+    const bpBias = new Float64Array(N);
+    for (let idx = 0; idx < N; idx++) bpBias[idx] = uR[idx] + uC[idx];
+    if (dfsSolve(180000, bpBias, 64)) return { solved: true, grid };
+
+    return { solved: false, grid };
   }
+
+  return { solve, grid };
 }
 
-// Deterministic per-puzzle work budget (line solves), a function of size.
-// Measured throughput is roughly 20k-55k line solves/sec (longer lines are
-// slower), so the budgets below sum to at most ~340k line solves over a
-// 10-puzzle set, keeping even an all-unsolved set near 15 s locally.
-function budgetFor(width, height) {
-  const cells = width * height;
-  if (cells <= 900) return 10000;
-  if (cells <= 2500) return 100000;
-  return 25000;
+// --- I/O Driver ---
+function parsePuzzle(text) {
+  const raw = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  let p = 0;
+  while (p < raw.length && raw[p].trim() === '') p++;
+  const dims = raw[p++].trim().split(/\s+/).map(Number);
+  const W = dims[0];
+  const H = dims[1];
+  const parseClue = (line) => {
+    const t = (line || '').trim();
+    if (!t || t === '0') return [];
+    return t.split(/\s+/).map(Number).filter((x) => x > 0);
+  };
+  const rowClues = new Array(H);
+  for (let r = 0; r < H; r++) rowClues[r] = parseClue(raw[p++]);
+  const colClues = new Array(W);
+  for (let c = 0; c < W; c++) colClues[c] = parseClue(raw[p++]);
+  return { W, H, rowClues, colClues };
 }
 
-function probeParamsFor(width, height) {
-  const cells = width * height;
-  if (cells <= 900) return { rootCap: 8000, unkMax: 800, workCap: 3000 };
-  if (cells <= 2500) return { rootCap: 85000, unkMax: 800, workCap: 4000 };
-  return { rootCap: 20000, unkMax: 800, workCap: 4000 };
-}
-
-function solvePuzzle(puzzle) {
-  const solver = new Solver(puzzle);
-  const pp = probeParamsFor(puzzle.width, puzzle.height);
-  const { grid } = solver.solve(budgetFor(puzzle.width, puzzle.height), pp.rootCap, pp.unkMax, pp.workCap);
-  return grid;
-}
-
-function gridText(puzzle, grid) {
-  const rows = [];
-  for (let y = 0; y < puzzle.height; y++) {
-    let row = '';
-    const base = y * puzzle.width;
-    for (let x = 0; x < puzzle.width; x++) row += grid[base + x] === FILLED ? '#' : '.';
-    rows.push(row);
+function formatSolution(W, H, grid) {
+  const rows = new Array(H);
+  for (let r = 0; r < H; r++) {
+    let s = '';
+    const off = r * W;
+    for (let c = 0; c < W; c++) {
+      s += grid[off + c] === 1 ? '#' : '.';
+    }
+    rows[r] = s;
   }
   return rows.join('\n') + '\n';
 }
 
-// ---------- entry point ----------
+function main() {
+  const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  const entries = fs.readdirSync(inputDir)
+    .filter((name) => fs.existsSync(path.join(inputDir, name, 'puzzle.txt')))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
-for (const id of readdirSync(inputDir).sort()) {
-  const text = readFileSync(join(inputDir, id, 'puzzle.txt'), 'utf8');
-  const puzzle = parsePuzzle(text);
-  let out;
-  try {
-    const grid = solvePuzzle(puzzle);
-    out = gridText(puzzle, grid);
-  } catch {
-    out = Array.from({ length: puzzle.height }, () => '.'.repeat(puzzle.width)).join('\n') + '\n';
+  for (let i = 0; i < entries.length; i++) {
+    const id = entries[i];
+    const inPath = path.join(inputDir, id, 'puzzle.txt');
+    const outDir = path.join(outputDir, id);
+    const outPath = path.join(outDir, 'solution.txt');
+
+    const { W, H, rowClues, colClues } = parsePuzzle(fs.readFileSync(inPath, 'utf8'));
+    const solver = createSolver(W, H, rowClues, colClues);
+    const { grid } = solver.solve();
+
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(outPath, formatSolution(W, H, grid), 'utf8');
   }
-  mkdirSync(join(outputDir, id), { recursive: true });
-  writeFileSync(join(outputDir, id, 'solution.txt'), out);
 }
+
+main();
